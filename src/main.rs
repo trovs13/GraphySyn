@@ -1,216 +1,99 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod board;
+mod editor;
+mod model;
 
-use board::{Board, Stroke};
-use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Pos2, Sense, Shape, Vec2};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use eframe::egui::{self, vec2, Align2, Color32, FontId, RichText, Sense};
+use model::{Book, Library};
+use std::{path::PathBuf, time::Instant};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tool { Pen, Marker, Eraser, Line, Rect, Ellipse }
+pub const ACCENT: Color32 = Color32::from_rgb(0x39, 0x79, 0x69);
+pub fn hex(s: &str) -> Color32 { Color32::from_hex(s).unwrap_or(Color32::from_rgb(32, 37, 43)) }
 
-struct App {
-    board: Board,
-    tool: Tool,
-    color: [u8; 3],
-    width: f32,
-    pan: Vec2,
-    zoom: f32,
-    current: Option<Stroke>,
-    start: [f32; 2],
-    last: Option<[f32; 2]>,
-    autosave: PathBuf,
-    saved_at: Instant,
-    status: String,
+pub struct App {
+    pub lib: Library, pub open: Option<usize>, pub ed: editor::Editor,
+    path: PathBuf, pub dirty: bool, saved: Instant, pub status: String, confirm: Option<usize>,
 }
-
 impl App {
     fn new() -> Self {
         let dir = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("GraphySyn");
         let _ = std::fs::create_dir_all(&dir);
-        let autosave = dir.join("quadro.json");
-        let mut board = Board::default();
+        let path = dir.join("biblioteca.json");
         let mut status = String::new();
-        if autosave.exists() {
-            match Board::load(&autosave) {
-                Ok(s) => board.strokes = s,
-                Err(e) => {
-                    // preserva o arquivo com problema em vez de sobrescrevê-lo
-                    let _ = std::fs::rename(&autosave, autosave.with_extension("corrompido"));
-                    status = format!("Falha ao abrir o último quadro: {e}");
+        let lib = if path.exists() {
+            Library::load(&path).unwrap_or_else(|e| {
+                let _ = std::fs::rename(&path, path.with_extension("corrompido"));
+                status = format!("Biblioteca ilegível (arquivo preservado): {e}");
+                Library::default()
+            })
+        } else { Library::default() };
+        App { lib, open: None, ed: Default::default(), path, dirty: false, saved: Instant::now(), status, confirm: None }
+    }
+    pub fn save(&mut self) {
+        match self.lib.save(&self.path) { Ok(()) => self.dirty = false, Err(e) => self.status = format!("Erro ao salvar: {e}") }
+        self.saved = Instant::now();
+    }
+    fn home(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new("SEU ESPAÇO DE ESTUDO").small().color(ACCENT));
+            ui.label(RichText::new("Meus quadros.").size(34.0).strong());
+            ui.label("Uma ideia, um traço. Sem limites de página.");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("+ Novo quadro").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                    self.lib.books.push(Book::new(self.lib.books.len()));
+                    self.open = Some(self.lib.books.len() - 1);
+                    self.ed = Default::default();
+                    self.dirty = true;
                 }
-            }
-        }
-        Self { board, tool: Tool::Pen, color: [30, 30, 30], width: 3.0, pan: Vec2::ZERO, zoom: 1.0,
-               current: None, start: [0.0; 2], last: None, autosave, saved_at: Instant::now(), status }
-    }
-
-    fn autosave_now(&mut self) {
-        match self.board.save(&self.autosave) {
-            Ok(()) => self.board.dirty = false,
-            Err(e) => self.status = format!("Erro ao salvar: {e}"),
-        }
-        self.saved_at = Instant::now();
-    }
-
-    fn save_as(&mut self) {
-        let dialog = rfd::FileDialog::new().add_filter("Quadro", &["json"]).set_file_name("quadro.json");
-        if let Some(path) = dialog.save_file() {
-            self.status = match self.board.save(&path) {
-                Ok(()) => "Quadro salvo".into(),
-                Err(e) => format!("Erro ao salvar: {e}"),
-            };
-        }
-    }
-
-    fn open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Quadro", &["json"]).pick_file() {
-            match Board::load(&path) {
-                Ok(s) => {
-                    self.board.checkpoint(); // Ctrl+Z volta ao quadro anterior
-                    self.board.strokes = s;
-                    self.status = "Quadro aberto".into();
-                }
-                Err(e) => self.status = format!("Arquivo inválido: {e}"),
-            }
-        }
-    }
-
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (t, name) in [(Tool::Pen, "Caneta"), (Tool::Marker, "Marca-texto"), (Tool::Eraser, "Borracha"),
-                              (Tool::Line, "Linha"), (Tool::Rect, "Retângulo"), (Tool::Ellipse, "Elipse")] {
-                ui.selectable_value(&mut self.tool, t, name);
-            }
-            ui.separator();
-            ui.color_edit_button_srgb(&mut self.color);
-            ui.add(egui::Slider::new(&mut self.width, 1.0..=30.0).text("espessura"));
-            ui.separator();
-            if ui.button("Desfazer").clicked() { self.board.undo(); }
-            if ui.button("Refazer").clicked() { self.board.redo(); }
-            if ui.button("Abrir").clicked() { self.open(); }
-            if ui.button("Salvar").clicked() { self.save_as(); }
-            if ui.button("Limpar").clicked() && !self.board.strokes.is_empty() {
-                self.board.checkpoint();
-                self.board.strokes.clear();
-            }
-            if ui.button(format!("{:.0}%", self.zoom * 100.0)).clicked() { self.zoom = 1.0; self.pan = Vec2::ZERO; }
-            ui.label(&self.status);
-        });
-    }
-
-    fn canvas(&mut self, ui: &mut egui::Ui) {
-        let (res, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-        let origin = res.rect.min.to_vec2();
-        painter.rect_filled(res.rect, 0.0, Color32::WHITE);
-        let (pointer, down, pressed, scroll, zoom) = ui.input(|i| (
-            i.pointer.interact_pos(), i.pointer.button_down(PointerButton::Primary),
-            i.pointer.button_pressed(PointerButton::Primary), i.smooth_scroll_delta, i.zoom_delta()));
-
-        if res.hovered() {
-            self.pan += scroll;
-            if let Some(p) = pointer {
-                let new = (self.zoom * zoom).clamp(0.1, 10.0);
-                let anchor = p.to_vec2() - origin;
-                self.pan = anchor - (anchor - self.pan) * (new / self.zoom);
-                self.zoom = new;
-            }
-        }
-        if res.dragged_by(PointerButton::Secondary) || res.dragged_by(PointerButton::Middle) {
-            self.pan += res.drag_delta();
-        }
-
-        if let Some(p) = pointer {
-            let w = (p.to_vec2() - origin - self.pan) / self.zoom;
-            let w = [w.x, w.y];
-            if pressed && res.contains_pointer() {
-                self.start = w;
-                self.last = Some(w);
-                if self.tool == Tool::Eraser {
-                    self.board.checkpoint();
-                } else {
-                    let [r, g, b] = self.color;
-                    let (alpha, width) = if self.tool == Tool::Marker { (90, self.width * 4.0) } else { (255, self.width) };
-                    self.current = Some(Stroke { points: vec![w], color: [r, g, b, alpha], width });
-                }
-            }
-            if let (true, Some(last)) = (down, self.last) {
-                if self.tool == Tool::Eraser {
-                    // interpola para não pular traços em movimentos rápidos
-                    let radius = 8.0 / self.zoom;
-                    let steps = ((w[0] - last[0]).hypot(w[1] - last[1]) / radius).ceil().max(1.0) as usize;
-                    for i in 0..=steps {
-                        let t = i as f32 / steps as f32;
-                        self.board.erase([last[0] + (w[0] - last[0]) * t, last[1] + (w[1] - last[1]) * t], radius);
-                    }
-                } else if let Some(s) = &mut self.current {
-                    match self.tool {
-                        Tool::Pen | Tool::Marker => {
-                            let q = s.points[s.points.len() - 1];
-                            if (w[0] - q[0]).hypot(w[1] - q[1]) * self.zoom > 1.0 { s.points.push(w); }
+                if ui.button("Importar").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Biblioteca", &["json", "permuta"]).pick_file() {
+                        match Library::load(&p) {
+                            Ok(l) => { self.lib.books.extend(l.books); self.dirty = true; self.status = "Importado".into(); }
+                            Err(e) => self.status = format!("Falha ao importar: {e}"),
                         }
-                        _ => s.points = shape(self.tool, self.start, w),
                     }
                 }
-                self.last = Some(w);
-            }
-        }
-        if !down {
-            self.last = None;
-            if let Some(s) = self.current.take() {
-                self.board.checkpoint();
-                self.board.strokes.push(Arc::new(s));
-            }
-        }
-
-        let to_screen = |p: &[f32; 2]| Pos2::new(p[0], p[1]) * self.zoom + origin + self.pan;
-        for s in self.board.strokes.iter().map(|s| s.as_ref()).chain(&self.current) {
-            let points: Vec<Pos2> = s.points.iter().map(to_screen).collect();
-            let width = s.width * self.zoom;
-            // não desenha o que está fora da tela
-            if !egui::Rect::from_points(&points).expand(width).intersects(res.rect) { continue; }
-            let [r, g, b, a] = s.color;
-            let color = Color32::from_rgba_unmultiplied(r, g, b, a);
-            if a == 255 || points.len() == 1 {
-                painter.circle_filled(points[0], width / 2.0, color);
-                painter.circle_filled(points[points.len() - 1], width / 2.0, color);
-            }
-            if points.len() > 1 { painter.add(Shape::line(points, egui::Stroke::new(width, color))); }
-        }
+                if ui.button("Backup de tudo").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_file_name("graphysyn-backup.json").save_file() {
+                        self.status = match self.lib.save(&p) { Ok(()) => "Backup salvo".into(), Err(e) => e.to_string() };
+                    }
+                }
+                ui.label(&self.status);
+            });
+            ui.separator();
+            let mut delete = None;
+            ui.horizontal_wrapped(|ui| for (i, b) in self.lib.books.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    let (r, resp) = ui.allocate_exact_size(vec2(170.0, 210.0), Sense::click());
+                    ui.painter().rect_filled(r, 12.0, hex(&b.cover));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{:02}", i + 1), FontId::proportional(40.0), Color32::WHITE);
+                    if resp.clicked() { self.open = Some(i); self.ed = Default::default(); }
+                    ui.label(RichText::new(&b.name).strong());
+                    let ask = self.confirm == Some(i);
+                    if ui.small_button(if ask { "Confirmar exclusão?" } else { "Excluir" }).clicked() {
+                        if ask { delete = Some(i); } else { self.confirm = Some(i); }
+                    }
+                });
+            });
+            if let Some(i) = delete { self.lib.books.remove(i); self.confirm = None; self.dirty = true; }
+        }));
     }
 }
-
-fn shape(tool: Tool, a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
-    match tool {
-        Tool::Rect => vec![a, [b[0], a[1]], b, [a[0], b[1]], a],
-        Tool::Ellipse => (0..=72).map(|i| {
-            let t = i as f32 / 72.0 * std::f32::consts::TAU;
-            [(a[0] + b[0]) / 2.0 + (b[0] - a[0]) / 2.0 * t.cos(), (a[1] + b[1]) / 2.0 + (b[1] - a[1]) / 2.0 * t.sin()]
-        }).collect(),
-        _ => vec![a, b],
-    }
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.current.is_none() {
-            // Ctrl+Shift+Z precisa ser consumido antes de Ctrl+Z
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || i.consume_key(Modifiers::COMMAND, Key::Y)) { self.board.redo(); }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) { self.board.undo(); }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) { self.save_as(); }
-        }
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.canvas(ui));
-        if self.board.dirty {
-            if self.saved_at.elapsed().as_secs() >= 5 && self.current.is_none() { self.autosave_now(); }
-            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        if self.open.is_some() { self.editor(ctx) } else { self.home(ctx) }
+        if self.dirty {
+            if self.saved.elapsed().as_secs() >= 3 && !ctx.input(|i| i.pointer.any_down()) { self.save(); }
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
         }
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        if self.board.dirty { self.autosave_now(); }
-    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { if self.dirty { self.save(); } }
 }
-
 fn main() -> eframe::Result {
-    eframe::run_native("GraphySyn", Default::default(), Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native("GraphySyn", Default::default(), Box::new(|cc| {
+        cc.egui_ctx.set_theme(egui::Theme::Light);
+        Ok(Box::new(App::new()))
+    }))
 }
